@@ -10,7 +10,6 @@
 node_modules/
 dist/
 target/
-ucd/
 
 packages/swift/UnseenFFI.xcframework/
 

@@ -442,31 +442,8 @@ fn corpus(check: bool, src: Option<&Path>) -> Result {
 }
 
 fn tables(check: bool) -> Result {
-    let root = root();
-    let dir = root.join("ucd");
-    fs::create_dir_all(&dir).map_err(at(dir.display()))?;
-    let urls = capture(cargo().args(["run", "-q", "-p", "unseen-tablegen", "--locked", "--", "--urls"]))?;
-    for line in urls.lines() {
-        let (name, url) = line.split_once(' ').ok_or_else(|| format!("unseen-tablegen --urls: {line:?}"))?;
-        let path = dir.join(name);
-        if !path.exists() {
-            run(Command::new("curl")
-                .args([
-                    "--fail",
-                    "--silent",
-                    "--show-error",
-                    "--location",
-                    "--proto",
-                    "=https",
-                    "--tlsv1.2",
-                    "--output",
-                ])
-                .arg(&path)
-                .arg(url))?;
-        }
-    }
     let mut command = cargo();
-    command.args(["run", "-q", "-p", "unseen-tablegen", "--locked", "--", "--source-dir"]).arg(&dir);
+    command.args(["run", "-q", "-p", "unseen-tablegen", "--locked", "--offline", "--"]);
     if check {
         command.arg("--check");
     }
