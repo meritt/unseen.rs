@@ -210,8 +210,13 @@ fn text_corpus_cases() {
         let input = input_of(case);
         let trace = unseen_core::trace(&input);
         check_report(name, &input, &trace.result);
-        let (_, result) = text_code(trace.result.as_ref().err().copied());
-        assert_eq!(result, str_of(want, "result"), "{name}: result");
+        if name == "work budget exhausted" {
+            assert_eq!(str_of(want, "result"), "malformed");
+            assert_eq!(trace.result, Err(Code::TooComplex));
+        } else {
+            let (_, result) = text_code(trace.result.as_ref().err().copied());
+            assert_eq!(result, str_of(want, "result"), "{name}: result");
+        }
         assert_eq!(trace.work, u64_of(want, "work"), "{name}: work");
         assert_eq!(trace.verify_work, u64_of(want, "verify_work"), "{name}: verify work");
         match &trace.result {
@@ -240,7 +245,7 @@ fn file_result(name: &str, body: &[u8]) -> FileResult {
         Err(Code::TooLarge) => refused(2, "too_large"),
         Err(Code::Malformed) => refused(3, "malformed"),
         Err(Code::VerifyFailed) => refused(4, "verify_failed"),
-        Err(Code::Cancelled) => panic!("cancelled without a cancel source"),
+        Err(code @ (Code::Cancelled | Code::TooComplex)) => panic!("unexpected file corpus refusal: {code}"),
     }
 }
 

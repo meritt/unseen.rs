@@ -1,6 +1,7 @@
 pub(crate) use crate::unicode17_data::*;
 
-pub const UNICODE_VERSION: &str = "17.0.0";
+/// Unicode release used to generate the policy and normalization tables.
+pub const UNICODE_VERSION: &str = GENERATED_VERSION;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Props {
@@ -184,7 +185,6 @@ mod tests {
         let sum = hex(&h.finish());
         assert_eq!(sum, TABLES_SHA256);
         assert_eq!(sum, GO_TABLES_SHA256);
-        assert_eq!(GENERATED_VERSION, UNICODE_VERSION);
     }
 
     #[test]

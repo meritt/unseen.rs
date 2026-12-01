@@ -4,7 +4,7 @@
   "unicode_tables_sha256": "5b993c2db384a20722df72845ec2b77191186afbd9af7ffc688170dae9d7166f",
   "max_input_bytes": 104857600,
   "max_work": 1677721600,
-  "max_normalize_work": 3355443200,
+  "max_normalize_work": 6710886400,
   "scalars_sha256": "b9ed26a9d4be55e3b804dcfe8464255d82cfe84fcbd13bcaf3120124f6188eb6",
   "random": {
     "seed": "0x5eed7e47c0a90001",

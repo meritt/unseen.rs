@@ -8,8 +8,8 @@ license.workspace = true
 repository.workspace = true
 keywords = ["unicode", "sanitize", "invisible", "homoglyph", "text"]
 categories = ["text-processing", "encoding"]
-include = ["src/**/*.rs", "Cargo.toml"]
-license-file = "../../LICENSE"
+readme = "../../readme.md"
+include = ["src/**/*.rs", "Cargo.toml", "LICENSE"]
 
 [dev-dependencies]
 unseen-test-support.workspace = true

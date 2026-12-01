@@ -1,5 +1,3 @@
-use crate::utf8;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Type {
     pub mime: &'static str,
@@ -39,26 +37,25 @@ pub(crate) fn text_subtype(ext: &str) -> Option<&'static str> {
 }
 
 pub(crate) fn gate_ext(name: &[u8]) -> Option<&'static str> {
-    let dot = name.iter().rposition(|&b| b == b'.' || b == b'/')?;
-    if name[dot] == b'/' {
-        return None;
-    }
-    let mut suffix = &name[dot + 1..];
-    let mut lower = Vec::with_capacity(suffix.len());
-    while !suffix.is_empty() {
-        let (r, size) = utf8::decode(suffix);
-        suffix = &suffix[size..];
-        // The only non-ASCII scalars whose simple lowercase mapping is ASCII.
-        let b = match r {
-            0x41..=0x5A => r as u8 + 32,
-            0x00..=0x7F => r as u8,
-            0x0130 => b'i',
-            0x212A => b'k',
-            _ => return None,
+    BINARY_EXTS.iter().copied().chain(TEXT_SUBTYPES.iter().map(|(e, _)| *e)).find(|ext| has_extension(name, ext))
+}
+
+fn has_extension(mut name: &[u8], ext: &str) -> bool {
+    for &letter in ext.as_bytes().iter().rev() {
+        let Some((&last, before)) = name.split_last() else { return false };
+        if last.eq_ignore_ascii_case(&letter) {
+            name = before;
+            continue;
+        }
+        let non_ascii_capital = match letter {
+            b'i' => "\u{130}",
+            b'k' => "\u{212A}",
+            _ => return false,
         };
-        lower.push(b);
+        let Some(before) = name.strip_suffix(non_ascii_capital.as_bytes()) else { return false };
+        name = before;
     }
-    BINARY_EXTS.iter().copied().chain(TEXT_SUBTYPES.iter().map(|(e, _)| *e)).find(|e| e.as_bytes() == lower)
+    name.ends_with(b".")
 }
 
 pub(crate) fn sniff_type(body: &[u8]) -> Option<Type> {

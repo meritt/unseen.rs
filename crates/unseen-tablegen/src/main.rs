@@ -2,14 +2,16 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::io::Read;
+use std::path::Path;
+use std::process::{Command, ExitCode, Stdio};
 
 use unseen_test_support::{Sha256, hex};
 
 const UNICODE_VERSION: &str = "17.0.0";
 const MAX_CODE_POINT: u32 = 0x10_FFFF;
 const MAX_SOURCE_SIZE: usize = 8 << 20;
+const USAGE: &str = "usage: unseen-tablegen [--check] | --urls";
 
 struct Source {
     name: &'static str,
@@ -167,14 +169,10 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<()> {
-    let mut out = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../unseen-core/src/unicode17_data.rs");
-    let mut source_dir = None;
+    let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("../unseen-core/src/unicode17_data.rs");
     let mut check = false;
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
+    for arg in std::env::args().skip(1) {
         match arg.as_str() {
-            "--source-dir" => source_dir = Some(PathBuf::from(args.next().ok_or("--source-dir needs a value")?)),
-            "--out" => out = PathBuf::from(args.next().ok_or("--out needs a value")?),
             "--check" => check = true,
             "--urls" => {
                 for src in &SOURCES {
@@ -182,15 +180,11 @@ fn run() -> Result<()> {
                 }
                 return Ok(());
             }
-            _ => {
-                return Err(format!(
-                    "unknown argument {arg:?}\nusage: unseen-tablegen --source-dir DIR [--out FILE] [--check] | --urls"
-                ));
-            }
+            _ => return Err(format!("unknown argument {arg:?}\n{USAGE}")),
         }
     }
-    let source_dir = source_dir.ok_or("--source-dir is required; `cargo xtask tables` downloads the files")?;
-    let files = load_sources(&source_dir)?;
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("data/unicode-{UNICODE_VERSION}.zip"));
+    let files = load_sources(&source)?;
     let db = build_database(&files)?;
     let generated = render(&db);
     if check {
@@ -206,15 +200,41 @@ fn run() -> Result<()> {
     Ok(())
 }
 
-fn load_sources(dir: &Path) -> Result<Vec<String>> {
+fn read_member(zip: &Path, name: &str) -> Result<Vec<u8>> {
+    let mut child = Command::new("unzip")
+        .arg("-p")
+        .arg(zip)
+        .arg(name)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("unzip {}: {e}", zip.display()))?;
+    let bytes = read_bounded(child.stdout.take().expect("stdout was piped"), name);
+    if bytes.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait().map_err(|e| format!("unzip {}: {e}", zip.display()))?;
+    let bytes = bytes?;
+    if !status.success() {
+        return Err(format!("unzip {} {name}: {status}", zip.display()));
+    }
+    Ok(bytes)
+}
+
+fn read_bounded(reader: impl Read, name: &str) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader.take(MAX_SOURCE_SIZE as u64 + 1).read_to_end(&mut bytes).map_err(|e| format!("{name}: {e}"))?;
+    if bytes.len() > MAX_SOURCE_SIZE {
+        return Err(format!("{name} exceeds {MAX_SOURCE_SIZE} bytes"));
+    }
+    Ok(bytes)
+}
+
+fn load_sources(zip: &Path) -> Result<Vec<String>> {
     SOURCES
         .iter()
         .map(|src| {
-            let path = dir.join(src.name);
-            let data = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-            if data.len() > MAX_SOURCE_SIZE {
-                return Err(format!("{} exceeds {MAX_SOURCE_SIZE} bytes", src.name));
-            }
+            let data = read_member(zip, src.name)?;
             let sum = hex(&Sha256::digest(&data));
             if sum != src.sha256 {
                 return Err(format!("{}: SHA-256 {sum}, want {}", src.name, src.sha256));
@@ -505,7 +525,6 @@ fn build_twins(files: &[String], values: &[Scalar]) -> Result<Vec<(u32, u8, u32)
                 if script == values[from as usize].script {
                     continue;
                 }
-                // Members ascend, so the first match is the lowest.
                 if let Some(&to) = members.iter().find(|&&to| {
                     values[to as usize].script == script
                         && values[to as usize].category == values[from as usize].category
