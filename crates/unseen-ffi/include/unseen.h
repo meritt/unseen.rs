@@ -19,6 +19,7 @@ enum {
     UNSEEN_CANCELLED = 6,
     UNSEEN_INVALID_ARGUMENT = 7,
     UNSEEN_INTERNAL = 8,
+    UNSEEN_TOO_COMPLEX = 9,
 };
 
 enum {
@@ -72,6 +73,7 @@ typedef struct unseen_report {
     unseen_fragment *edits;
     size_t edits_len;
     bool truncated;
+    /* Edit reason code N has its counters at index N - 1. */
     size_t spans[UNSEEN_EDIT_REASONS];
     size_t bytes[UNSEEN_EDIT_REASONS];
     unseen_fragment at;
@@ -105,4 +107,4 @@ void unseen_dealloc(uint8_t *p, size_t len);
 }
 #endif
 
-#endif /* UNSEEN_H */
+#endif

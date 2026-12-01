@@ -201,7 +201,7 @@ private func fileRecord(_ name: String, _ body: [UInt8]) -> FileRecord {
 
 @Test func textCorpusCases() throws {
     let corpus = try loadCorpus("text.json")
-    #expect(corpus.unicodeVersion == Unseen.unicodeVersion)
+    #expect(try corpus.unicodeVersion == Unseen.unicodeVersion)
     for c in corpus.cases where c.slow != true {
         let input = expand(c.input)
         do {
@@ -243,11 +243,19 @@ private func checkReport(_ name: String, _ text: String, _ output: [UInt8]) {
     }
 }
 
-@Test func reasonsFollowTheCodes() {
-    for (i, reason) in Reason.allCases.enumerated() {
-        #expect(reason.rawValue == String(cString: unseen_reason_name(UInt32(i + 1))))
+@Test func reasonsFollowTheCodes() throws {
+    for code in UInt32(UNSEEN_REASON_BOM)...UInt32(UNSEEN_REASON_MARK_OVERFLOW) {
+        let reason = try Reason(code: code)
+        #expect(reason.rawValue == String(cString: unseen_reason_name(code)))
     }
-    #expect(Reason(code: 0) == nil)
+    #expect(throws: Refusal(error: .unknownReason(.max), at: nil)) { try Reason(code: .max) }
+}
+
+@Test func binaryContract() throws {
+    try Unseen.checkVersion(String(cString: unseen_version()))
+    #expect(throws: UnseenError.versionMismatch) { try Unseen.checkVersion("0.1.0") }
+    #expect(throws: UnseenError.tooComplex) { try UnseenError.check(UInt32(UNSEEN_TOO_COMPLEX)) }
+    #expect(UnseenError.tooComplex.code == String(cString: unseen_status_name(UInt32(UNSEEN_TOO_COMPLEX))))
 }
 
 @Test func report() throws {

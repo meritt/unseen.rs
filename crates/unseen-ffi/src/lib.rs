@@ -17,6 +17,7 @@ pub const UNSEEN_BINARY: u32 = 5;
 pub const UNSEEN_CANCELLED: u32 = 6;
 pub const UNSEEN_INVALID_ARGUMENT: u32 = 7;
 pub const UNSEEN_INTERNAL: u32 = 8;
+pub const UNSEEN_TOO_COMPLEX: u32 = 9;
 
 const REASONS: [Reason; 15] = [
     Reason::Bom,
@@ -144,7 +145,6 @@ impl unseen_report {
     }
 }
 
-// The offsets packages/npm/unseen.js reads on wasm32.
 #[cfg(target_pointer_width = "32")]
 const _: () = assert!(
     size_of::<unseen_result>() == 28
@@ -203,6 +203,7 @@ const fn code_status(code: Code) -> u32 {
     match code {
         Code::UnsupportedType => UNSEEN_UNSUPPORTED_TYPE,
         Code::TooLarge => UNSEEN_TOO_LARGE,
+        Code::TooComplex => UNSEEN_TOO_COMPLEX,
         Code::Malformed => UNSEEN_MALFORMED,
         Code::VerifyFailed => UNSEEN_VERIFY_FAILED,
         Code::Cancelled => UNSEEN_CANCELLED,
@@ -381,6 +382,7 @@ pub extern "C" fn unseen_status_name(status: u32) -> *const c_char {
         UNSEEN_CANCELLED => c"cancelled",
         UNSEEN_INVALID_ARGUMENT => c"invalid_argument",
         UNSEEN_INTERNAL => c"internal",
+        UNSEEN_TOO_COMPLEX => c"too_complex",
         _ => c"unknown",
     }
     .as_ptr()
@@ -570,6 +572,7 @@ mod tests {
 
     #[test]
     fn static_strings() {
+        assert_eq!(code_status(Code::TooComplex), UNSEEN_TOO_COMPLEX);
         // SAFETY: both return static NUL-terminated strings.
         unsafe {
             assert_eq!(CStr::from_ptr(unseen_unicode_version()).to_str(), Ok(unseen_core::UNICODE_VERSION));

@@ -5,9 +5,11 @@ use crate::unicode17::{
     GRAPHEME_SPACING_MARK, Props, RANGES, RGI_SEQUENCES, Sequence, is_variation_sequence, lookup, range_index,
     search_ranges,
 };
-use crate::utf8;
+use crate::{Code, utf8};
 
+/// Maximum byte length of the text input and cleaned output.
 pub const MAX_INPUT_BYTES: usize = 100 << 20;
+/// Maximum scalar-policy work units per pass.
 pub const MAX_WORK: u64 = 16 * MAX_INPUT_BYTES as u64;
 
 const MAX_EMOJI_SCALARS: usize = 10;
@@ -18,26 +20,43 @@ const VARIATION_WORK: u64 = 15;
 
 const BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
 
+/// Why a span was edited or the input was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Reason {
+    /// A leading UTF-8 byte order mark was removed.
     Bom,
+    /// A Unicode noncharacter was removed.
     Noncharacter,
+    /// A scalar unassigned in the pinned Unicode release was removed.
     Unassigned,
+    /// A private-use scalar was removed.
     PrivateUse,
+    /// A bidirectional formatting control was removed.
     BidiControl,
+    /// A join control outside a preserved emoji sequence was removed.
     JoinControl,
+    /// A variation selector outside a preserved sequence was removed.
     VariationSelector,
+    /// A format or default-ignorable character was removed.
     Format,
+    /// A combining mark or grapheme extender without a base was removed.
     DetachedMark,
+    /// Horizontal whitespace before a line boundary or the end of input was removed.
     TrailingSpace,
+    /// A letter was replaced by a look-alike in the target script.
     Homoglyph,
+    /// A line break was normalized to LF, including removing the CR from CRLF.
     LineBreak,
+    /// Input was refused at an invalid UTF-8 byte.
     InvalidUtf8,
+    /// Input was refused at NUL or a non-whitespace control.
     Control,
+    /// A run of more than 32 extenders attached to a base was refused.
     MarkOverflow,
 }
 
 impl Reason {
+    /// Reasons with edit totals in a successful report.
     pub const EDIT: [Reason; 12] = [
         Reason::Bom,
         Reason::Noncharacter,
@@ -53,6 +72,7 @@ impl Reason {
         Reason::LineBreak,
     ];
 
+    /// Stable machine-readable spelling.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -96,14 +116,6 @@ enum Class {
     Extender,
     Remove(Reason),
     Reject,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ScanError {
-    Malformed,
-    TooLarge,
-    Cancelled,
-    VerifyFailed,
 }
 
 const PLAIN_NO: u8 = 0;
@@ -209,13 +221,13 @@ const fn classify(r: u32, p: Props) -> Class {
 pub(crate) fn scan(
     input: &[u8],
     cancel: &dyn Fn() -> bool,
-    visit: &mut dyn FnMut(Span) -> Result<(), ScanError>,
-) -> (Result<(), ScanError>, u64) {
+    visit: &mut dyn FnMut(Span) -> Result<(), Code>,
+) -> (Result<(), Code>, u64) {
     if cancel() {
-        return (Err(ScanError::Cancelled), 0);
+        return (Err(Code::Cancelled), 0);
     }
     if input.len() > MAX_INPUT_BYTES {
-        return (Err(ScanError::TooLarge), 0);
+        return (Err(Code::TooLarge), 0);
     }
     let mut w = Walker::new(input, cancel, visit);
     let result = w.scan();
@@ -235,7 +247,7 @@ struct RgiEntry {
 struct Walker<'a> {
     input: &'a [u8],
     cancel: &'a dyn Fn() -> bool,
-    visit: &'a mut dyn FnMut(Span) -> Result<(), ScanError>,
+    visit: &'a mut dyn FnMut(Span) -> Result<(), Code>,
     work: u64,
     next_check: u64,
     span: Option<Span>,
@@ -244,11 +256,7 @@ struct Walker<'a> {
 }
 
 impl<'a> Walker<'a> {
-    fn new(
-        input: &'a [u8],
-        cancel: &'a dyn Fn() -> bool,
-        visit: &'a mut dyn FnMut(Span) -> Result<(), ScanError>,
-    ) -> Self {
+    fn new(input: &'a [u8], cancel: &'a dyn Fn() -> bool, visit: &'a mut dyn FnMut(Span) -> Result<(), Code>) -> Self {
         let empty = RgiEntry { pair: (u32::MAX, u32::MAX), lo: 0, hi: 0, work: 0 };
         Walker {
             input,
@@ -264,7 +272,7 @@ impl<'a> Walker<'a> {
 }
 
 impl Walker<'_> {
-    fn scan(&mut self) -> Result<(), ScanError> {
+    fn scan(&mut self) -> Result<(), Code> {
         let input = self.input;
         let mut pos = 0;
         let mut cluster_base = false;
@@ -290,8 +298,6 @@ impl Walker<'_> {
                 continue;
             }
 
-            // Unreachable while `decode` refuses surrogates and scalars past
-            // U+10FFFF, which are all the tables leave out.
             let Some(props) = self.lookup(r)? else {
                 self.emit(pos, pos + size, Action::Reject(Reason::InvalidUtf8))?;
                 pos += size;
@@ -349,7 +355,7 @@ impl Walker<'_> {
         self.flush()
     }
 
-    fn plain_run(&mut self, start: usize, cluster_base: &mut bool) -> Result<usize, ScanError> {
+    fn plain_run(&mut self, start: usize, cluster_base: &mut bool) -> Result<usize, Code> {
         let input = self.input;
         let mut at = start;
         while at < input.len() {
@@ -357,10 +363,11 @@ impl Walker<'_> {
             if byte < 0x80 {
                 match PLAIN[usize::from(byte)] {
                     PLAIN_BASE | PLAIN_SPACE => {
-                        let end = input[at + 1..]
+                        let limit = input.len().min(at + CHECK_EVERY as usize);
+                        let end = input[at + 1..limit]
                             .iter()
                             .position(|&b| b >= 0x80 || !matches!(PLAIN[usize::from(b)], PLAIN_BASE | PLAIN_SPACE))
-                            .map_or(input.len(), |n| at + 1 + n);
+                            .map_or(limit, |n| at + 1 + n);
                         self.charge(end - at, &[1])?;
                         *cluster_base = PLAIN[usize::from(input[end - 1])] == PLAIN_BASE;
                         at = end;
@@ -397,7 +404,7 @@ impl Walker<'_> {
         Ok(at)
     }
 
-    fn kept_marks(&mut self, at: usize, first: u32) -> Result<Option<usize>, ScanError> {
+    fn kept_marks(&mut self, at: usize, first: u32) -> Result<Option<usize>, Code> {
         match lookup(first) {
             Some(p)
                 if p.flags & (FLAG_EMOJI | FLAG_EXTENDED_PICTOGRAPHIC) == 0
@@ -434,7 +441,7 @@ impl Walker<'_> {
     }
 
     #[inline]
-    fn charge(&mut self, count: usize, round: &[u64]) -> Result<(), ScanError> {
+    fn charge(&mut self, count: usize, round: &[u64]) -> Result<(), Code> {
         let total = count as u64 * round.iter().sum::<u64>();
         if self.work + total < self.next_check && self.work + total <= MAX_WORK {
             self.work += total;
@@ -444,7 +451,7 @@ impl Walker<'_> {
     }
 
     #[cold]
-    fn charge_rounds(&mut self, mut count: usize, round: &[u64]) -> Result<(), ScanError> {
+    fn charge_rounds(&mut self, mut count: usize, round: &[u64]) -> Result<(), Code> {
         if count == 1 {
             return round.iter().try_for_each(|&n| self.add_work(n));
         }
@@ -464,13 +471,7 @@ impl Walker<'_> {
         }
     }
 
-    fn longest_rgi(
-        &mut self,
-        pos: usize,
-        first: u32,
-        first_size: usize,
-        props: Props,
-    ) -> Result<Option<usize>, ScanError> {
+    fn longest_rgi(&mut self, pos: usize, first: u32, first_size: usize, props: Props) -> Result<Option<usize>, Code> {
         if props.flags & (FLAG_EMOJI | FLAG_EXTENDED_PICTOGRAPHIC) == 0 {
             return Ok(None);
         }
@@ -530,7 +531,7 @@ impl Walker<'_> {
         base: u32,
         size: usize,
         props: Props,
-    ) -> Result<Option<usize>, ScanError> {
+    ) -> Result<Option<usize>, Code> {
         if props.flags & FLAG_EXTENDED_PICTOGRAPHIC == 0 {
             return Ok(None);
         }
@@ -550,7 +551,7 @@ impl Walker<'_> {
         Ok(Some(next + selector_size))
     }
 
-    fn first_rgi_range(&mut self, first: u32, second: u32) -> Result<(usize, usize), ScanError> {
+    fn first_rgi_range(&mut self, first: u32, second: u32) -> Result<(usize, usize), Code> {
         let slot = (first ^ second.rotate_left(5)) as usize % RGI_CACHE_SLOTS;
         let entry = self.rgi_cache[slot];
         if entry.pair == (first, second) {
@@ -565,7 +566,7 @@ impl Walker<'_> {
         Ok((lo, hi))
     }
 
-    fn rgi_prefix_range(&mut self, prefix: &[u32], lo: usize, hi: usize) -> Result<(usize, usize), ScanError> {
+    fn rgi_prefix_range(&mut self, prefix: &[u32], lo: usize, hi: usize) -> Result<(usize, usize), Code> {
         let (mut start_lo, mut start_hi) = (lo, hi);
         while start_lo < start_hi {
             let mid = usize::midpoint(start_lo, start_hi);
@@ -587,7 +588,7 @@ impl Walker<'_> {
         Ok((start_lo, end_lo))
     }
 
-    fn compare_rgi_prefix(&mut self, candidate: Sequence, prefix: &[u32]) -> Result<std::cmp::Ordering, ScanError> {
+    fn compare_rgi_prefix(&mut self, candidate: Sequence, prefix: &[u32]) -> Result<std::cmp::Ordering, Code> {
         use std::cmp::Ordering;
         let stored = candidate.scalars();
         let same = stored.iter().zip(prefix).take_while(|(s, p)| s == p).count();
@@ -603,7 +604,7 @@ impl Walker<'_> {
         Ok(order)
     }
 
-    fn extender_chain(&mut self, pos: usize) -> Result<(usize, usize), ScanError> {
+    fn extender_chain(&mut self, pos: usize) -> Result<(usize, usize), Code> {
         let input = self.input;
         let (mut at, mut count) = (pos, 0);
         while at < input.len() {
@@ -636,14 +637,14 @@ impl Walker<'_> {
         Ok((at, count))
     }
 
-    fn lookup(&mut self, r: u32) -> Result<Option<Props>, ScanError> {
+    fn lookup(&mut self, r: u32) -> Result<Option<Props>, Code> {
         self.add_work(LOOKUP_WORK)?;
         Ok(lookup(r))
     }
 
-    fn add_work(&mut self, n: u64) -> Result<(), ScanError> {
+    fn add_work(&mut self, n: u64) -> Result<(), Code> {
         if self.work > MAX_WORK || n > MAX_WORK - self.work {
-            return Err(ScanError::Malformed);
+            return Err(Code::TooComplex);
         }
         self.work += n;
         if self.work < self.next_check {
@@ -651,14 +652,14 @@ impl Walker<'_> {
         }
         self.next_check = self.work + CHECK_EVERY;
         if (self.cancel)() {
-            return Err(ScanError::Cancelled);
+            return Err(Code::Cancelled);
         }
         Ok(())
     }
 
-    fn emit(&mut self, start: usize, end: usize, action: Action) -> Result<(), ScanError> {
+    fn emit(&mut self, start: usize, end: usize, action: Action) -> Result<(), Code> {
         if start != self.cursor || end <= start || end > self.input.len() {
-            return Err(ScanError::Malformed);
+            return Err(Code::VerifyFailed);
         }
         if let Some(span) = &mut self.span
             && (span.action == action || matches!((span.action, action), (Action::Reject(_), Action::Reject(_))))
@@ -673,7 +674,7 @@ impl Walker<'_> {
         Ok(())
     }
 
-    fn flush(&mut self) -> Result<(), ScanError> {
+    fn flush(&mut self) -> Result<(), Code> {
         match self.span.take() {
             Some(span) => (self.visit)(span),
             None => Ok(()),
@@ -702,7 +703,7 @@ mod tests {
         false
     }
 
-    fn spans(input: &[u8]) -> (Vec<Span>, Result<(), ScanError>) {
+    fn spans(input: &[u8]) -> (Vec<Span>, Result<(), Code>) {
         let mut out = Vec::new();
         let (result, _) = scan(input, &never, &mut |span| {
             out.push(span);
@@ -786,10 +787,10 @@ mod tests {
         let mut visit = |_: Span| Ok(());
         let mut w = Walker::new(b"", &never, &mut visit);
         w.work = MAX_WORK;
-        assert_eq!(w.add_work(1), Err(ScanError::Malformed));
+        assert_eq!(w.add_work(1), Err(Code::TooComplex));
         w.work = MAX_WORK - 1;
         assert_eq!(w.add_work(1), Ok(()));
-        assert_eq!(w.add_work(1), Err(ScanError::Malformed));
+        assert_eq!(w.add_work(1), Err(Code::TooComplex));
         assert_eq!(w.work, MAX_WORK);
     }
 
@@ -825,14 +826,14 @@ mod tests {
     #[test]
     fn cancellation_is_checked_at_start_and_every_256_units() {
         let (result, work) = scan(b"x", &|| true, &mut |_| Ok(()));
-        assert_eq!((result, work), (Err(ScanError::Cancelled), 0));
+        assert_eq!((result, work), (Err(Code::Cancelled), 0));
         let calls = std::cell::Cell::new(0);
         let cancel = || {
             calls.set(calls.get() + 1);
             calls.get() > 2
         };
         let (result, work) = scan(&[b'a'; 1000], &cancel, &mut |_| Ok(()));
-        assert_eq!(result, Err(ScanError::Cancelled));
+        assert_eq!(result, Err(Code::Cancelled));
         assert_eq!(work, 257);
     }
 }

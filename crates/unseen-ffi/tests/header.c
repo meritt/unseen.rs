@@ -36,6 +36,7 @@ static void statuses(void) {
         {UNSEEN_CANCELLED, "cancelled"},
         {UNSEEN_INVALID_ARGUMENT, "invalid_argument"},
         {UNSEEN_INTERNAL, "internal"},
+        {UNSEEN_TOO_COMPLEX, "too_complex"},
     };
     for (size_t i = 0; i < sizeof all / sizeof all[0]; i++) {
         expect(named(unseen_status_name(all[i].code), all[i].name), all[i].name);

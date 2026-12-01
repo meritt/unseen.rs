@@ -1,4 +1,31 @@
 #![forbid(unsafe_code)]
+#![deny(missing_docs)]
+//! Deterministic UTF-8 text cleanup and file classification using pinned Unicode tables.
+//!
+//! [`sanitize_text`] accepts bytes and returns an owned UTF-8 buffer. A second pass
+//! checks that the cleaned bytes are a fixed point. [`sanitize_text_report`] also
+//! records half-open byte ranges in the original input, before any normalization.
+//! [`MAX_EDITS`] bounds the listed edits. The output and totals cover the whole
+//! input even when [`Report::truncated`] is true.
+//!
+//! The policy removes format controls, bidi controls, private-use characters,
+//! noncharacters, and unassigned scalars. Recognized emoji sequences retain their
+//! joiners and variation selectors. Attached combining marks within the policy
+//! limit and form feed are preserved. It removes trailing horizontal whitespace,
+//! including the two spaces used for a Markdown hard break. Homoglyph replacement
+//! depends on the scripts present in a word and on ASCII-dot-separated host labels.
+//!
+//! Text input and output are each limited to [`MAX_INPUT_BYTES`]. Each pass has
+//! separate [scalar](MAX_WORK) and [normalization](MAX_NORMALIZE_WORK) work budgets.
+//! An exhausted budget returns [`Code::TooComplex`]. The `_with` operations poll
+//! the supplied callback synchronously and return [`Code::Cancelled`] when it returns true.
+//!
+//! ```
+//! let report = unseen_core::sanitize_text_report("🍏a\u{200b}b".as_bytes())?;
+//! assert_eq!(report.output, "🍏ab".as_bytes());
+//! assert_eq!((report.edits[0].start, report.edits[0].end), (5, 8));
+//! # Ok::<(), unseen_core::Refusal>(())
+//! ```
 
 mod normalize;
 mod policy;
@@ -9,8 +36,8 @@ mod unicode17;
 mod unicode17_data;
 mod utf8;
 
-use normalize::{Ledger, Normalizer};
-use policy::{Action, ScanError};
+use normalize::{Ledger, Normalizer, Output};
+use policy::Action;
 
 pub use normalize::MAX_NORMALIZE_WORK;
 pub use policy::{MAX_INPUT_BYTES, MAX_WORK, Reason};
@@ -19,22 +46,32 @@ pub use unicode17::UNICODE_VERSION;
 #[doc(hidden)]
 pub const UNICODE_TABLES_SHA256: &str = unicode17::TABLES_SHA256;
 
+/// Stable refusal codes for text cleanup and file classification.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Code {
+    /// The file's extension or contents do not identify a supported type.
     UnsupportedType,
+    /// The input or output exceeds [`MAX_INPUT_BYTES`].
     TooLarge,
+    /// Input violates the text policy or contains invalid UTF-8.
     Malformed,
+    /// A scan or normalization pass exhausted its work budget.
+    TooComplex,
+    /// The independent pass could not verify the cleaned output.
     VerifyFailed,
+    /// The caller's cancellation callback returned true.
     Cancelled,
 }
 
 impl Code {
+    /// The machine-readable spelling shared with the bindings.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::UnsupportedType => "unsupported_type",
             Self::TooLarge => "too_large",
             Self::Malformed => "malformed",
+            Self::TooComplex => "too_complex",
             Self::VerifyFailed => "verify_failed",
             Self::Cancelled => "cancelled",
         }
@@ -49,25 +86,47 @@ impl std::fmt::Display for Code {
 
 impl std::error::Error for Code {}
 
+/// Text carries cleaned bytes. A recognized binary carries only its type and extension.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FileOutcome {
-    Text { mime: &'static str, ext: &'static str, output: Vec<u8> },
-    Binary { mime: &'static str, ext: &'static str },
+    /// A supported text file with verified UTF-8 output.
+    Text {
+        /// Media type selected from the filename extension.
+        mime: &'static str,
+        /// Recognized filename extension in lowercase, without the dot.
+        ext: &'static str,
+        /// Cleaned bytes owned by the caller.
+        output: Vec<u8>,
+    },
+    /// A recognized binary format classified from its content signature.
+    Binary {
+        /// Detected media type.
+        mime: &'static str,
+        /// Canonical extension for the detected format, without the dot.
+        ext: &'static str,
+    },
 }
 
+/// Clean UTF-8 bytes and verify that the result is byte-for-byte stable.
 pub fn sanitize_text(input: &[u8]) -> Result<Vec<u8>, Code> {
     sanitize_text_with(input, &|| false)
 }
 
+/// Clean and verify text, polling for cancellation during both passes.
 pub fn sanitize_text_with(input: &[u8], cancel: &dyn Fn() -> bool) -> Result<Vec<u8>, Code> {
     trace_with(input, cancel).result
 }
 
+/// Classify the file by its extension and contents, and clean a recognized text file.
 pub fn sanitize_file(name: impl AsRef<[u8]>, body: &[u8]) -> Result<FileOutcome, Code> {
     sanitize_file_with(name, body, &|| false)
 }
 
+/// Poll before classifying the file and throughout text cleanup.
 pub fn sanitize_file_with(name: impl AsRef<[u8]>, body: &[u8], cancel: &dyn Fn() -> bool) -> Result<FileOutcome, Code> {
+    if cancel() {
+        return Err(Code::Cancelled);
+    }
     let ext = sniff::gate_ext(name.as_ref()).ok_or(Code::UnsupportedType)?;
     let typ = sniff::sniff_type(body).ok_or(Code::UnsupportedType)?;
     if typ.mime != "text/plain" {
@@ -78,40 +137,57 @@ pub fn sanitize_file_with(name: impl AsRef<[u8]>, body: &[u8], cancel: &dyn Fn()
     Ok(FileOutcome::Text { mime, ext, output })
 }
 
+/// Maximum number of individually listed fragments in a report.
 pub const MAX_EDITS: usize = 100_000;
 
+/// A half-open byte range in the original input, with an optional replacement scalar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Fragment {
+    /// Inclusive byte offset into the original input.
     pub start: usize,
+    /// Exclusive byte offset into the original input.
     pub end: usize,
+    /// Reason for the edit, or the first rejection reason in a refused span.
     pub reason: Reason,
+    /// Replacement scalar for a substitution. A removal carries `None`.
     pub with: Option<char>,
 }
 
+/// Number of affected spans and original bytes for one reason.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Total {
+    /// Number of affected input spans for this reason.
     pub spans: usize,
+    /// Total size of the affected spans in original UTF-8 bytes.
     pub bytes: usize,
 }
 
+/// Complete output and aggregate totals. The ordered edit list contains at most [`MAX_EDITS`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Report {
+    /// Complete, verified UTF-8 output owned by the caller.
     pub output: Vec<u8>,
+    /// Ordered, non-overlapping edits to the original input.
     pub edits: Vec<Fragment>,
+    /// Whether additional edits were omitted from the list.
     pub truncated: bool,
     totals: [Total; Reason::EDIT.len()],
 }
 
 impl Report {
+    /// Returns the complete counts for a reason, including edits omitted from the list.
     #[must_use]
     pub fn total(&self, reason: Reason) -> Total {
         Reason::EDIT.iter().position(|&r| r == reason).map_or_else(Total::default, |i| self.totals[i])
     }
 }
 
+/// A refusal, with the rejected input span when the text violates a scalar policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Refusal {
+    /// Machine-readable cause of the refusal.
     pub code: Code,
+    /// Original byte range of a policy rejection. Size, budget and cancellation have no location.
     pub at: Option<Fragment>,
 }
 
@@ -126,10 +202,12 @@ impl std::fmt::Display for Refusal {
 
 impl std::error::Error for Refusal {}
 
+/// Clean and verify UTF-8 bytes and report edits in original byte offsets.
 pub fn sanitize_text_report(input: &[u8]) -> Result<Report, Refusal> {
     sanitize_text_report_with(input, &|| false)
 }
 
+/// Return a cleanup report, polling for cancellation during both passes.
 pub fn sanitize_text_report_with(input: &[u8], cancel: &dyn Fn() -> bool) -> Result<Report, Refusal> {
     let run = run(input, cancel, true);
     match run.trace.result {
@@ -141,6 +219,7 @@ pub fn sanitize_text_report_with(input: &[u8], cancel: &dyn Fn() -> bool) -> Res
     }
 }
 
+/// Recognized text filename extensions and their output media types.
 #[must_use]
 pub fn text_extensions() -> &'static [(&'static str, &'static str)] {
     &sniff::TEXT_SUBTYPES
@@ -171,20 +250,18 @@ struct Run {
 }
 
 fn run(input: &[u8], cancel: &dyn Fn() -> bool, report: bool) -> Run {
-    // Oversized input is refused by the scan; reserving for it first could
-    // abort on the allocation instead.
     let mut output = Vec::with_capacity(if input.len() > MAX_INPUT_BYTES { 0 } else { input.len() });
     let mut rejected = None;
-    let mut n = Normalizer::new(cancel, Some(&mut output), report);
+    let mut n = Normalizer::new(input, cancel, Output::Buffer(&mut output), report);
     let (mut scanned, work) = policy::scan(input, cancel, &mut |span| match span.action {
-        Action::Keep => n.write(&input[span.start..span.end], span.start),
+        Action::Keep => n.write(span.start, span.end),
         Action::Remove(reason) => {
             n.removed(Fragment { start: span.start, end: span.end, reason, with: None });
             Ok(())
         }
         Action::Reject(reason) => {
             rejected = Some(Fragment { start: span.start, end: span.end, reason, with: None });
-            Err(ScanError::Malformed)
+            Err(Code::Malformed)
         }
     });
     if scanned.is_ok() {
@@ -192,32 +269,24 @@ fn run(input: &[u8], cancel: &dyn Fn() -> bool, report: bool) -> Run {
     }
     let work = work + n.work;
     let ledger = n.ledger.take();
+    drop(n);
     if let Err(err) = scanned {
-        let code = match err {
-            ScanError::TooLarge => Code::TooLarge,
-            ScanError::Cancelled => Code::Cancelled,
-            ScanError::Malformed | ScanError::VerifyFailed => Code::Malformed,
-        };
-        return Run { trace: Trace { result: Err(code), work, verify_work: 0 }, rejected, ledger: None };
+        return Run { trace: Trace { result: Err(err), work, verify_work: 0 }, rejected, ledger: None };
     }
 
-    let mut v = Normalizer::new(cancel, None, false);
+    let mut v = Normalizer::new(&output, cancel, Output::Verify(Some(&output)), false);
     let (mut verified, verify_work) = policy::scan(&output, cancel, &mut |span| match span.action {
-        Action::Keep => v.write(&output[span.start..span.end], span.start),
-        Action::Remove(_) | Action::Reject(_) => Err(ScanError::VerifyFailed),
+        Action::Keep => v.write(span.start, span.end),
+        Action::Remove(_) | Action::Reject(_) => Err(Code::VerifyFailed),
     });
     if verified.is_ok() {
         verified = v.close();
     }
-    if verified.is_ok() && v.edits != 0 {
-        verified = Err(ScanError::VerifyFailed);
-    }
     let verify_work = verify_work + v.work;
     let result = match verified {
         Ok(()) => Ok(output),
-        Err(ScanError::VerifyFailed) => Err(Code::VerifyFailed),
-        Err(ScanError::Cancelled) => Err(Code::Cancelled),
-        Err(ScanError::Malformed | ScanError::TooLarge) => Err(Code::Malformed),
+        Err(Code::Malformed | Code::TooLarge) => Err(Code::VerifyFailed),
+        Err(err) => Err(err),
     };
     Run { trace: Trace { result, work, verify_work }, rejected: None, ledger }
 }
@@ -283,12 +352,19 @@ mod tests {
         );
         assert_eq!(text("a \t\r\nb\rc\x0Bd\u{85}e\u{2028}f\x0Cg \u{A0}"), Ok("a\nb\nc\nd\ne\nf\x0Cg".into()));
         assert_eq!(text("  x\u{A0} y"), Ok("  x\u{A0} y".into()));
+        assert_eq!(text("a \x0Cb"), Ok("a\x0Cb".into()));
+        assert_eq!(text("Markdown  \nnext"), Ok("Markdown\nnext".into()));
+        for stable in ["Сору", "https://раураӏ.сом/login", "раураӏ。com раураӏ．com раураӏ｡com"]
+        {
+            assert_eq!(text(stable), Ok(stable.into()));
+        }
     }
 
     #[test]
     fn report_normalization() {
         use Reason::{Format, Homoglyph, LineBreak, TrailingSpace};
         assert_eq!(edits("\u{430}pple"), ("apple".into(), vec![(0, 2, Homoglyph, Some('a'))]));
+        assert_eq!(edits("🍏аpple"), ("🍏apple".into(), vec![(4, 6, Homoglyph, Some('a'))]));
         assert_eq!(
             edits("\u{430}\u{200B}ppl\u{435}"),
             ("apple".into(), vec![(0, 2, Homoglyph, Some('a')), (2, 5, Format, None), (8, 10, Homoglyph, Some('e'))])
@@ -386,5 +462,7 @@ mod tests {
         assert_eq!(sanitize_file("a.txt", b""), Err(Code::UnsupportedType));
         assert_eq!(sanitize_file("a.txt", b"GIF89a"), Ok(FileOutcome::Binary { mime: "image/gif", ext: "gif" }));
         assert_eq!(sanitize_file("a.txt", b"<svg/>"), Ok(FileOutcome::Binary { mime: "image/svg+xml", ext: "svg" }));
+        assert_eq!(sanitize_file_with("a.txt", b"GIF89a", &|| true), Err(Code::Cancelled));
+        assert_eq!(sanitize_file_with("a.unknown", b"text", &|| true), Err(Code::Cancelled));
     }
 }
