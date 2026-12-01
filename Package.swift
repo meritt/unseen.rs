@@ -1,8 +1,8 @@
-// swift-tools-version: 6.2
+// swift-tools-version: 6.4
 import Foundation
 import PackageDescription
 
-let release: (url: String, checksum: String)? = (url: "https://github.com/meritt/unseen.rs/releases/download/v0.1.0/unseen-v0.1.0-xcframework.zip", checksum: "c548264ca8fec1c2c63614b29dc0d2a5a1f7b49564b71f50a1e90abaf62394d3")
+let release: (url: String, checksum: String)? = (url: "https://github.com/meritt/unseen.rs/releases/download/v0.2.0/unseen-v0.2.0-xcframework.zip", checksum: "d3159ae5d9b2d56a432a4f2e62428bc0ed8b8fe2a24be3c9e45be50945fed265")
 
 let local = "packages/swift/UnseenFFI.xcframework"
 let ffi: Target
@@ -16,7 +16,7 @@ if FileManager.default.fileExists(atPath: Context.packageDirectory + "/" + local
 
 let package = Package(
     name: "Unseen",
-    platforms: [.macOS(.v26)],
+    platforms: [.macOS(.v27)],
     products: [
         .library(name: "Unseen", targets: ["Unseen"]),
     ],
